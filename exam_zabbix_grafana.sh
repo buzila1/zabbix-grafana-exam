@@ -39,9 +39,12 @@ GRAFANA_USER="${GRAFANA_USER:-admin}"
 GRAFANA_PASS="${GRAFANA_PASS:-admin}"
 GRAFANA_PLUGIN="${GRAFANA_PLUGIN:-alexanderzobnin-zabbix-app}"
 GRAFANA_DS_NAME="${GRAFANA_DS_NAME:-Zabbix}"
+GRAFANA_VERSION="${GRAFANA_VERSION:-}"          # версия для запасной установки .deb (иначе — latest)
+GRAFANA_DEB_URL="${GRAFANA_DEB_URL:-}"          # прямой URL .deb (необязательно)
 SURNAME="${1:-${SURNAME:-}}"
 LOG_FILE="${LOG_FILE:-/var/log/exam-zabbix-grafana-install.log}"
 TMP_DEB=""
+TMP_GRAFANA_DEB=""
 
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
@@ -63,7 +66,12 @@ fi
 mkdir -p "$(dirname "$LOG_FILE")"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
-cleanup() { [[ -n "$TMP_DEB" && -f "$TMP_DEB" ]] && rm -f "$TMP_DEB" || true; }
+cleanup() {
+    local f
+    for f in "$TMP_DEB" "$TMP_GRAFANA_DEB"; do
+        if [[ -n "$f" && -f "$f" ]]; then rm -f "$f"; fi
+    done
+}
 trap cleanup EXIT
 
 on_error() {
@@ -189,8 +197,9 @@ apt-get install -y \
     zabbix-server-pgsql \
     zabbix-frontend-php \
     zabbix-apache-conf \
+    zabbix-sql-scripts \
     zabbix-agent
-ok "Пакеты Zabbix установлены."
+ok "Пакеты Zabbix установлены (включая zabbix-sql-scripts с server.sql.gz)."
 
 # --- 1.3 PostgreSQL: роль, БД, импорт схемы --------------------------------
 step "Блок 1.3. Настройка PostgreSQL (БД ${DB_NAME}, пользователь ${DB_USER})"
@@ -311,8 +320,11 @@ elif [[ -f /etc/zabbix/apache.conf && ! -e /etc/apache2/conf-enabled/zabbix.conf
     ln -s /etc/zabbix/apache.conf /etc/apache2/conf-enabled/zabbix.conf
 fi
 if command -v a2enmod >/dev/null 2>&1; then
-    PHP_MOD="$(ls /etc/apache2/mods-available/php*.load 2>/dev/null | head -n1 | xargs -r basename -s .load || true)"
-    [[ -n "$PHP_MOD" ]] && a2enmod "$PHP_MOD" >/dev/null 2>&1 || true
+    PHP_LOAD="$(find /etc/apache2/mods-available -maxdepth 1 -name 'php*.load' -print -quit 2>/dev/null || true)"
+    if [[ -n "$PHP_LOAD" ]]; then
+        PHP_MOD="$(basename "$PHP_LOAD" .load)"
+        a2enmod "$PHP_MOD" >/dev/null 2>&1 || true
+    fi
 fi
 
 # --- 1.8 Запуск и автозагрузка служб ---------------------------------------
@@ -355,12 +367,80 @@ fi
 step "БЛОК 2/4. Установка Grafana из официального репозитория"
 
 install -d -m 0755 /etc/apt/keyrings
-curl -fsSL --retry 3 --connect-timeout 20 https://apt.grafana.com/gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/grafana.gpg
-cat > /etc/apt/sources.list.d/grafana.list <<'EOF'
+GRAFANA_REPO_READY=0
+GPG_TMP="/tmp/grafana-gpg.key"
+if curl -fsSL --retry 3 --connect-timeout 20 -o "$GPG_TMP" https://apt.grafana.com/gpg.key \
+    && gpg --dearmor --yes -o /etc/apt/keyrings/grafana.gpg < "$GPG_TMP"; then
+    rm -f "$GPG_TMP"
+    cat > /etc/apt/sources.list.d/grafana.list <<'EOF'
 deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main
 EOF
-apt-get update -y
-apt-get install -y grafana
+    if apt-get update -y; then
+        GRAFANA_REPO_READY=1
+    else
+        warn "Не удалось обновить индекс пакетов из репозитория Grafana — переходим на официальный .deb."
+        rm -f /etc/apt/sources.list.d/grafana.list
+        apt-get update -y || true
+    fi
+else
+    rm -f "$GPG_TMP"
+    warn "Репозиторий apt.grafana.com недоступен (сеть/HTTP 403) — переходим на официальный .deb с dl.grafana.com."
+fi
+
+GRAFANA_INSTALLED=0
+if [[ "$GRAFANA_REPO_READY" == "1" ]] && apt-get install -y grafana; then
+    GRAFANA_INSTALLED=1
+    ok "Grafana установлена из официального репозитория (apt.grafana.com)."
+fi
+
+if [[ "$GRAFANA_INSTALLED" != "1" ]]; then
+    # Запасной путь: официальный .deb с dl.grafana.com (если apt.grafana.com заблокирован).
+    GRAFANA_ARCH="$(dpkg --print-architecture)"
+    GRAFANA_VER="$GRAFANA_VERSION"
+    GRAFANA_URL_EXPLICIT=0
+    if [[ -n "$GRAFANA_DEB_URL" ]]; then GRAFANA_URL_EXPLICIT=1; fi
+    if [[ -z "$GRAFANA_VER" && "$GRAFANA_URL_EXPLICIT" == "0" ]]; then
+        GRAFANA_VER="$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 \
+            https://api.github.com/repos/grafana/grafana/releases/latest 2>/dev/null \
+            | python3 -c 'import json,sys; print((json.load(sys.stdin).get("tag_name") or "").lstrip("v"))' 2>/dev/null || true)"
+    fi
+    if [[ "$GRAFANA_URL_EXPLICIT" == "0" && ! "$GRAFANA_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        GRAFANA_VER="13.4.0"   # известная стабильная версия; файл хранится на dl.grafana.com
+    fi
+    if [[ "$GRAFANA_URL_EXPLICIT" == "0" ]]; then
+        GRAFANA_DEB_URL="https://dl.grafana.com/oss/release/grafana_${GRAFANA_VER}_${GRAFANA_ARCH}.deb"
+    fi
+    TMP_GRAFANA_DEB="$(mktemp /tmp/grafana.XXXXXX.deb)"
+    info "Скачивание Grafana ${GRAFANA_VER} (${GRAFANA_ARCH}): ${GRAFANA_DEB_URL}"
+    if ! curl -fsSL --retry 3 --connect-timeout 20 -o "$TMP_GRAFANA_DEB" "$GRAFANA_DEB_URL"; then
+        if [[ "$GRAFANA_URL_EXPLICIT" == "0" && "$GRAFANA_VER" != "13.4.0" ]]; then
+            warn "Не удалось скачать Grafana ${GRAFANA_VER} — пробуем проверенную версию 13.4.0."
+            GRAFANA_VER="13.4.0"
+            GRAFANA_DEB_URL="https://dl.grafana.com/oss/release/grafana_13.4.0_${GRAFANA_ARCH}.deb"
+            curl -fsSL --retry 3 --connect-timeout 20 -o "$TMP_GRAFANA_DEB" "$GRAFANA_DEB_URL"
+        else
+            echo "ОШИБКА: не удалось скачать пакет Grafana: ${GRAFANA_DEB_URL}" >&2
+            exit 1
+        fi
+    fi
+    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 -o "${TMP_GRAFANA_DEB}.sha256" "${GRAFANA_DEB_URL}.sha256" 2>/dev/null; then
+        EXPECTED_SHA="$(awk 'NR==1{print $1}' "${TMP_GRAFANA_DEB}.sha256" | tr -d '\r')"
+        ACTUAL_SHA="$(sha256sum "$TMP_GRAFANA_DEB" | awk '{print $1}')"
+        rm -f "${TMP_GRAFANA_DEB}.sha256"
+        if [[ -n "$EXPECTED_SHA" && "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
+            echo "ОШИБКА: контрольная сумма скачанного .deb Grafana не совпала с ${GRAFANA_DEB_URL}.sha256" >&2
+            exit 1
+        fi
+        ok "SHA-256 файла Grafana совпала с опубликованной."
+    else
+        warn "Файл контрольной суммы .sha256 недоступен — пропускаем проверку."
+    fi
+    apt-get install -y "$TMP_GRAFANA_DEB"
+    rm -f "$TMP_GRAFANA_DEB"
+    TMP_GRAFANA_DEB=""
+    GRAFANA_INSTALLED=1
+    ok "Grafana ${GRAFANA_VER} установлена из официального .deb (dl.grafana.com)."
+fi
 
 systemctl daemon-reload
 systemctl enable grafana-server >/dev/null
@@ -397,10 +477,14 @@ if [[ ! -d "${PLUGIN_DIR}/${GRAFANA_PLUGIN}" && ! -d "${PLUGIN_DIR}/alexanderzob
     info "Установка плагина ${GRAFANA_PLUGIN} через grafana cli..."
     if command -v grafana >/dev/null 2>&1; then
         grafana cli plugins install "$GRAFANA_PLUGIN"
+    elif [[ -x /usr/sbin/grafana ]]; then
+        /usr/sbin/grafana cli plugins install "$GRAFANA_PLUGIN"
     elif command -v grafana-cli >/dev/null 2>&1; then
         grafana-cli plugins install "$GRAFANA_PLUGIN"
     elif [[ -x /usr/share/grafana/bin/grafana ]]; then
-        /usr/share/grafana/bin/grafana cli --homepath /usr/share/grafana plugins install "$GRAFANA_PLUGIN"
+        /usr/share/grafana/bin/grafana cli --homepath /usr/share/grafana \
+            --config /etc/grafana/grafana.ini --pluginsDir "$PLUGIN_DIR" \
+            plugins install "$GRAFANA_PLUGIN"
     else
         echo "Не найдена утилита grafana cli." >&2
         exit 1
@@ -572,9 +656,7 @@ def make_target(uid, ref_id="A"):
         "datasource": {"type": DS_TYPE, "uid": uid},
         "refId": ref_id,
         "queryType": "0",
-        "schema": 12,
-        "mode": 0,
-        "resultFormat": "time_series",
+        "schema": 13,
         "group": {"filter": GROUP_NAME},
         "host": {"filter": HOST_NAME},
         "application": {"filter": ""},
@@ -1027,7 +1109,8 @@ echo "  Zabbix Web UI : http://${SERVER_IP}/zabbix     (логин: ${ZBX_ADMIN_
 echo "  Grafana Web UI: http://${SERVER_IP}:3000        (логин: ${GRAFANA_USER} / пароль: ${GRAFANA_PASS})"
 echo "  Data Source   : ${GRAFANA_DS_NAME} -> ${ZBX_API_URL}"
 echo "  Дашборд       : ${DASHBOARD_TITLE}"
-echo "                  http://${SERVER_IP}:3000/d/exam-dashboard"
+DASHBOARD_PATH="${DASHBOARD_URL#http://127.0.0.1:3000}"
+echo "                  http://${SERVER_IP}:3000${DASHBOARD_PATH}"
 echo "  Хост в Zabbix : ${ZABBIX_HOST} (группа «${ZABBIX_GROUP}», элемент «${ZABBIX_ITEM}»)"
 echo "  Лог установки : ${LOG_FILE}"
 echo "================================================================"

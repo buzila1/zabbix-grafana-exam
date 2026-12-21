@@ -16,8 +16,9 @@ Zabbix, создаёт Data Source и дашборд `Exam_Dashboard_<Фамил
 
 - Чистая **Debian 13 (trixie)**, архитектура amd64/arm64.
 - Права `root` (или `sudo`).
-- Доступ в интернет (репозитории Debian, `repo.zabbix.com`, `apt.grafana.com`,
-  `grafana.com` для плагина).
+- Доступ в интернет (репозитории Debian, `repo.zabbix.com`,
+  `apt.grafana.com` или `dl.grafana.com` и `api.github.com` для установки
+  Grafana, `grafana.com` для плагина).
 - Свободные порты `80`, `3000`, `10050`, `10051`.
 - Время установки: примерно 5–10 минут.
 
@@ -52,7 +53,9 @@ sudo bash exam_zabbix_grafana.sh
 1. Подключает официальный репозиторий Zabbix 7.0 LTS для Debian 13
    (`zabbix-release_latest_7.0+debian13_all.deb`).
 2. Устанавливает `zabbix-server-pgsql`, `zabbix-frontend-php`,
-   `zabbix-apache-conf`, `zabbix-agent`, PostgreSQL, Apache и PHP-модули.
+   `zabbix-apache-conf`, `zabbix-sql-scripts`, `zabbix-agent`, PostgreSQL,
+   Apache и PHP-модули. Пакет `zabbix-sql-scripts` обязателен: именно он
+   содержит `/usr/share/zabbix-sql-scripts/postgresql/server.sql.gz`.
 3. Создаёт роль PostgreSQL `zabbix` (пароль `zabbix`) и базу `zabbix`,
    импортирует начальную схему `server.sql.gz`. При повторном запуске импорт
    пропускается, если схема уже есть.
@@ -73,8 +76,16 @@ sudo bash exam_zabbix_grafana.sh
 
 1. Подключает официальный репозиторий Grafana (`apt.grafana.com`, ключ в
    `/etc/apt/keyrings/grafana.gpg`).
-2. Устанавливает пакет `grafana`, добавляет `grafana-server` в автозагрузку,
-   запускает и ждёт ответа `http://127.0.0.1:3000/api/health`.
+2. Если `apt.grafana.com` недоступен (например, HTTP 403) или не удалось
+   обновить индекс пакетов, скрипт автоматически переходит на запасной
+   способ: скачивает официальный `.deb` Grafana с `dl.grafana.com`
+   (версия из GitHub Releases, иначе `13.4.0`; архитектура через
+   `dpkg --print-architecture`; если скачать последнюю версию не удалось —
+   запасная `13.4.0`), сверяет SHA-256 с опубликованным `.sha256` и
+   устанавливает через `apt-get install -y <файл>.deb`.
+3. Устанавливает пакет `grafana` (или `.deb`), добавляет `grafana-server`
+   в автозагрузку, запускает и ждёт ответа
+   `http://127.0.0.1:3000/api/health`.
 
 ### Блок 3 (25 б.) — Интеграция Zabbix и Grafana
 
@@ -161,6 +172,9 @@ sudo SURNAME=Petrov bash exam_zabbix_grafana.sh
 | `ZBX_ADMIN_USER` / `ZBX_ADMIN_PASS` (`Admin` / `zabbix`) | Учётные данные Zabbix API. |
 | `GRAFANA_USER` / `GRAFANA_PASS` (`admin` / `admin`) | Учётные данные Grafana API. |
 | `GRAFANA_DS_NAME` (`Zabbix`) | Имя Data Source в Grafana. |
+| `GRAFANA_PLUGIN` (`alexanderzobnin-zabbix-app`) | ID плагина Zabbix для Grafana. |
+| `GRAFANA_VERSION` (пусто = latest) | Версия Grafana для запасной установки из `.deb` (например, `13.4.0`); если пусто — берётся последний релиз с GitHub, при сбое — `13.4.0`. |
+| `GRAFANA_DEB_URL` (пусто) | Прямой URL `.deb` Grafana (переопределяет версию и зеркало). |
 | `FORCE=1` | Продолжить на ОС, отличной от Debian 13 (trixie). |
 
 Пример: `sudo ZABBIX_VERSION=7.4 SURNAME=Ivanov bash exam_zabbix_grafana.sh`.
